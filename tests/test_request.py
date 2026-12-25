@@ -1,6 +1,8 @@
 """The HTTP core: what is sent, what comes back, retries and pagination."""
 
 import socket
+import time
+from email.utils import formatdate
 
 import pytest
 
@@ -29,10 +31,37 @@ def test_params_extend_an_existing_query_string(client, miro):
     assert miro.last.query == {"limit": "5", "query": "x"}
 
 
-def test_full_url_is_used_as_given(miro):
-    client = MiroClient(token="t", base_url="http://unused.invalid")
+def test_full_url_on_the_same_host_is_used_as_given(client, miro):
     client.request("GET", f"{miro.url}/v2/boards")
     assert miro.last.path == "/v2/boards"
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "https://evil.example/v2/boards",
+        "https://api.miro.com.evil.example/v2/boards",
+        "https://api.miro.com@evil.example/v2/boards",
+        "http://api.miro.com/v2/boards",  # right host, but unencrypted
+        "@evil.example/v2/boards",
+        ".evil.example/v2/boards",
+    ],
+)
+def test_token_is_never_sent_to_another_host(monkeypatch, path, dry_run):
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: pytest.fail("request was sent"))
+    client = MiroClient(token="t", base_url="https://api.miro.com", dry_run=dry_run)
+    with pytest.raises(SystemExit, match="Refusing to send the Miro token"):
+        client.request("GET", path)
+
+
+def test_token_is_not_forwarded_on_redirect(client, miro):
+    miro.reply({}, status=302, headers={"Location": f"{miro.url}/elsewhere"})
+    client.get("/v2/boards")
+    first, redirected = miro.requests
+    assert first.headers["Authorization"] == "Bearer test-token"
+    assert redirected.path == "/elsewhere"
+    assert redirected.headers["Authorization"] is None
 
 
 def test_empty_response_becomes_a_success_object(client, miro):
@@ -82,6 +111,52 @@ def test_temporary_failure_is_retried(client, miro, sleeps, status):
     assert sleeps == [1]
 
 
+@pytest.mark.parametrize("method", ["PATCH", "DELETE"])
+def test_repeatable_writes_are_retried_after_a_server_error(client, miro, sleeps, method):
+    miro.reply({}, status=503)
+    client.request(method, "/v2/boards/b")
+    assert len(miro.requests) == 2
+
+
+@pytest.mark.parametrize(
+    "create",
+    [
+        lambda c: c.create_board("N"),
+        lambda c: c.copy_board("b"),
+        lambda c: c.copy_board_v1("b"),
+        lambda c: c.create_item("b", "cards", {}),
+    ],
+    ids=["create_board", "copy_board", "copy_board_v1", "create_item"],
+)
+def test_creates_are_not_repeated_after_a_server_error(client, miro, sleeps, create):
+    """Miro may have done the work before failing, so a retry could make a duplicate."""
+    miro.reply({}, status=503)
+    with pytest.raises(MiroError, match="HTTP 503.*may have gone through"):
+        create(client)
+    assert len(miro.requests) == 1
+
+
+def test_creates_are_retried_when_rate_limited(client, miro, sleeps):
+    miro.reply({}, status=429)
+    miro.reply({"id": "new"})
+    assert client.create_board("N") == {"id": "new"}
+
+
+def test_retry_after_can_be_a_date(client, miro, sleeps):
+    miro.reply({}, status=429, headers={"Retry-After": formatdate(time.time() + 30, usegmt=True)})
+    miro.reply({}, status=429, headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"})
+    client.get("/v2/boards")
+    assert 25 < sleeps[0] <= 30
+    assert sleeps[1] == 0  # already past
+
+
+@pytest.mark.parametrize("value", ["soon", "nan", "-5"])
+def test_unreadable_retry_after_falls_back_to_backoff(client, miro, sleeps, value):
+    miro.reply({}, status=429, headers={"Retry-After": value})
+    client.get("/v2/boards")
+    assert sleeps == [1]
+
+
 def test_retry_after_is_honoured_and_capped_at_a_minute(client, miro, sleeps):
     miro.reply({}, status=429, headers={"Retry-After": "7"})
     miro.reply({}, status=429, headers={"Retry-After": "3600"})
@@ -107,6 +182,15 @@ def test_unreachable_host_is_reported_as_a_network_error():
         with pytest.raises(MiroError, match="Network error") as exc:
             client.get("/v2/boards")
     assert exc.value.status == 0
+
+
+def test_timeout_while_reading_is_reported_as_a_network_error(client, monkeypatch):
+    def time_out(*args, **kwargs):
+        raise socket.timeout("timed out")
+
+    monkeypatch.setattr("urllib.request.urlopen", time_out)
+    with pytest.raises(MiroError, match="Network error: timed out"):
+        client.get("/v2/boards")
 
 
 # ---- pagination ----
