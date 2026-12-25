@@ -17,7 +17,7 @@ The Miro MCP connector is great for reading boards and creating diagrams, tables
 
 It is packaged as a Claude skill ([docs/claude-skill-SKILL.md](docs/claude-skill-SKILL.md)) with an MCP-first routing rule: use the connector when it can do the job, REST for the gaps.
 
-Features: automatic board-ID URL-encoding and URL parsing, token discovery that never prints the token, retry with backoff on 429/5xx, cursor and offset pagination, `--dry-run` on every command, `--yes` required for deletes and removals, and a `request` escape hatch for any endpoint (including `/v1` and Enterprise `/v2/orgs/...`).
+Features: automatic board-ID URL-encoding and URL parsing, token discovery that never prints the token, retry with backoff on 429/5xx (creates and copies are not repeated after a 5xx, so a retry never makes duplicates), cursor and offset pagination, `--dry-run` on every command, `--yes` required for deletes and removals, and a `request` escape hatch for any endpoint (including `/v1` and Enterprise `/v2/orgs/...`).
 
 ## Quick start
 

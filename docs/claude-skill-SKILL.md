@@ -53,7 +53,7 @@ python $S tags attach <board> <item_id> <tag_id>
 python $S request GET "/v2/boards/{board}/items/<id>/tags" --board <board>   # any endpoint
 ```
 
-Output is JSON on stdout; errors are JSON on stderr with status and response body. Read the body before retrying — Miro's error messages usually name the bad field.
+Output is JSON on stdout; errors are JSON on stderr with status and response body. After a 5xx on a create or copy, check whether the board or item exists before running it again. Read the body before retrying — Miro's error messages usually name the bad field.
 
 For endpoint shapes, field names, color values, and pagination details, read `references/endpoints.md`. For anything not listed there, use the `request` subcommand and check https://developers.miro.com/reference.
 

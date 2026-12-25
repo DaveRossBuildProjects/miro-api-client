@@ -28,6 +28,23 @@ def cli(miro, monkeypatch, capsys):
     return run
 
 
+@pytest.fixture
+def cli_error(cli, capsys):
+    """Run a command that must fail, and return the message from its JSON error."""
+
+    def run(*argv):
+        with pytest.raises(SystemExit) as exc:
+            cli(*argv)
+        assert exc.value.code == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        error = json.loads(err)
+        assert error["error"] is True
+        return error["message"]
+
+    return run
+
+
 # command line -> (HTTP method, path, query, JSON body)
 COMMANDS = [
     ("whoami", ("GET", "/v1/oauth-token", {}, None)),
@@ -111,9 +128,8 @@ DESTRUCTIVE = [
 
 
 @pytest.mark.parametrize("command", DESTRUCTIVE)
-def test_destructive_command_needs_yes(cli, miro, command):
-    with pytest.raises(SystemExit, match="without --yes"):
-        cli(*command.split())
+def test_destructive_command_needs_yes(cli_error, miro, command):
+    assert "without --yes" in cli_error(*command.split())
     assert miro.requests == []
 
 
@@ -129,11 +145,14 @@ def test_destructive_command_can_be_previewed(cli, miro, command):
     [
         (["request", "GET", "/v2/boards/{board}"], "pass --board"),
         (["request", "GET", "/v2/boards", "--param", "oops"], "expects key=value"),
+        (["request", "GET", "https://evil.example/"], "Refusing to send the Miro token"),
+        (["items", "create", "b", "cards", "--data", "{bad"], "Invalid JSON in argument"),
+        (["board", "create", "--name", "N", "--policy", "{bad"], "Invalid JSON in argument"),
+        (["items", "create", "b", "cards", "--data", "@missing.json"], "Cannot read missing.json"),
     ],
 )
-def test_bad_request_arguments_are_explained(cli, miro, argv, message):
-    with pytest.raises(SystemExit, match=message):
-        cli(*argv)
+def test_bad_arguments_are_explained(cli_error, miro, argv, message):
+    assert message in cli_error(*argv)
     assert miro.requests == []
 
 
@@ -171,7 +190,14 @@ def test_api_error_prints_json_to_stderr_and_exits_1(miro):
     assert "s3cret" not in result.stderr
 
 
+def test_failed_create_warns_that_it_may_have_gone_through(miro):
+    miro.reply({}, status=500)
+    result = run_script("board", "create", "--name", "N", MIRO_TOKEN="t", MIRO_API_BASE=miro.url)
+    assert result.returncode == 1
+    assert "Check Miro" in json.loads(result.stderr)["hint"]
+
+
 def test_missing_token_exits_1_with_instructions():
     result = run_script("whoami")
     assert (result.returncode, result.stdout) == (1, "")
-    assert "No Miro token found" in result.stderr
+    assert "No Miro token found" in json.loads(result.stderr)["message"]

@@ -98,6 +98,6 @@ Organization & team management (`/v2/orgs/{org_id}/...`), board export jobs (`/v
 ## 9. Pagination, rate limits, errors
 - Cursor pagination (items): response has `cursor`; pass it back until absent.
 - Offset pagination (boards, members, tags): `offset` + `limit`, stop at `total`.
-- Rate limit is credit-based per user per minute; 429 returns `Retry-After`. The client retries 429/5xx with backoff.
+- Rate limit is credit-based per user per minute; 429 returns `Retry-After`. The client retries 429 with backoff for every method, and 5xx for GET, PATCH and DELETE only. After a 5xx on a create or copy, check whether it went through before running it again.
 - 401 -> bad/expired token. 403 -> missing scope (`boards:write`, etc.) or no board access. 404 on a real board -> usually an unencoded `=` or the token's user can't see it.
 - `INVITATION_FAILED` on share is generic. Common causes, in order: the email is already a member or the owner of the board (check `members list` first); the org restricts sharing outside the company or to approved domains; the token's team can't see the board. Report it and check these; don't change board policy to fix it.

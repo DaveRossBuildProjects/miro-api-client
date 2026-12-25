@@ -24,6 +24,7 @@ Importable too:  from miro_api import MiroClient
 """
 
 import argparse
+import email.utils
 import json
 import os
 import re
@@ -35,12 +36,20 @@ import urllib.request
 
 BASE_URL = os.environ.get("MIRO_API_BASE", "https://api.miro.com")
 MAX_RETRIES = 5
+MAX_WAIT = 60
+
+# Methods that are safe to repeat after a 5xx, when Miro may already have done the work.
+# POST creates things, and so does PUT /v2/boards?copy_from=..., so neither is here.
+REPEATABLE_METHODS = {"GET", "PATCH", "DELETE"}
 
 
 class MiroError(Exception):
     def __init__(self, status, body, method, url):
         self.status, self.body, self.method, self.url = status, body, method, url
-        super().__init__(f"{method} {url} -> HTTP {status}: {body}")
+        self.hint = None
+        if 500 <= status < 600 and method not in REPEATABLE_METHODS:
+            self.hint = "The request may have gone through. Check Miro before running it again."
+        super().__init__(f"{method} {url} -> HTTP {status}: {body}" + (f" ({self.hint})" if self.hint else ""))
 
 
 def board_id_from(ref: str) -> str:
@@ -91,6 +100,26 @@ def _warn_if_open_perms(path):
         pass
 
 
+def _retry_wait(retry_after, attempt):
+    """Seconds to wait before the next try. Retry-After may be seconds or an HTTP date;
+    without a usable value, back off exponentially."""
+    value = (retry_after or "").strip()
+    wait = 2 ** attempt
+    if re.fullmatch(r"\d+(\.\d+)?", value):
+        wait = float(value)
+    elif value:
+        try:
+            wait = email.utils.parsedate_to_datetime(value).timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return max(0, min(wait, MAX_WAIT))
+
+
+def _origin(url):
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme.lower(), parts.netloc.lower()
+
+
 class MiroClient:
     def __init__(self, token=None, dry_run=False, base_url=BASE_URL):
         if token:
@@ -111,6 +140,9 @@ class MiroClient:
     def request(self, method, path, params=None, body=None):
         method = method.upper()
         url = path if path.startswith("http") else f"{self.base_url}{path}"
+        # Checked on the final URL, since a path such as "@other.host/" also changes the host.
+        if _origin(url) != _origin(self.base_url):
+            raise SystemExit(f"Refusing to send the Miro token to {url}: only {self.base_url} is allowed.")
         if params:
             clean = {k: v for k, v in params.items() if v is not None}
             if clean:
@@ -120,33 +152,33 @@ class MiroClient:
             return {"dry_run": True, "method": method, "url": url, "body": body}
 
         data = json.dumps(body).encode() if body is not None else None
-        headers = {
-            "Authorization": f"Bearer {self.token}",
-            "Accept": "application/json",
-        }
+        headers = {"Accept": "application/json"}
         if data is not None:
             headers["Content-Type"] = "application/json"
 
         for attempt in range(MAX_RETRIES):
             req = urllib.request.Request(url, data=data, method=method, headers=headers)
+            # Unredirected, so the token is not passed on if Miro redirects to another host.
+            req.add_unredirected_header("Authorization", f"Bearer {self.token}")
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
                     raw = resp.read().decode()
                     return json.loads(raw) if raw.strip() else {"status": resp.status, "ok": True}
             except urllib.error.HTTPError as e:
                 raw = e.read().decode(errors="replace")
-                if e.code == 429 or 500 <= e.code < 600:
-                    if attempt < MAX_RETRIES - 1:
-                        wait = float(e.headers.get("Retry-After") or 2 ** attempt)
-                        time.sleep(min(wait, 60))
-                        continue
+                # A 429 was rejected before any work was done, so any method can be repeated.
+                can_retry = e.code == 429 or (500 <= e.code < 600 and method in REPEATABLE_METHODS)
+                if can_retry and attempt < MAX_RETRIES - 1:
+                    time.sleep(_retry_wait(e.headers.get("Retry-After"), attempt))
+                    continue
                 try:
                     parsed = json.loads(raw)
                 except ValueError:
                     parsed = raw
                 raise MiroError(e.code, parsed, method, url) from None
-            except urllib.error.URLError as e:
-                raise MiroError(0, f"Network error: {e.reason} (is api.miro.com reachable?)", method, url) from None
+            except OSError as e:  # URLError, or a timeout or dropped connection while reading
+                reason = getattr(e, "reason", e)
+                raise MiroError(0, f"Network error: {reason} (is api.miro.com reachable?)", method, url) from None
         raise MiroError(429, "Retries exhausted", method, url)
 
     def get(self, path, **params):
@@ -312,10 +344,15 @@ def _kv(pairs):
 def _json_arg(s):
     if s is None:
         return None
-    if s.startswith("@"):
-        with open(s[1:]) as f:
-            return json.load(f)
-    return json.loads(s)
+    try:
+        if s.startswith("@"):
+            with open(s[1:]) as f:
+                return json.load(f)
+        return json.loads(s)
+    except OSError as e:
+        raise SystemExit(f"Cannot read {s[1:]}: {e.strerror}") from None
+    except ValueError as e:
+        raise SystemExit(f"Invalid JSON in {s if s.startswith('@') else 'argument'}: {e}") from None
 
 
 def _confirm(args, what):
@@ -415,13 +452,19 @@ def run(args):
     raise SystemExit("Unknown command")
 
 
+def _fail(details):
+    print(json.dumps({"error": True, **details}, indent=2), file=sys.stderr)
+    sys.exit(1)
+
+
 def main():
     args = build_parser().parse_args()
     try:
         result = run(args)
     except MiroError as e:
-        print(json.dumps({"error": True, "status": e.status, "method": e.method, "url": e.url, "body": e.body}, indent=2), file=sys.stderr)
-        sys.exit(1)
+        _fail({"status": e.status, "method": e.method, "url": e.url, "body": e.body, **({"hint": e.hint} if e.hint else {})})
+    except SystemExit as e:  # refusals and bad input, raised with a message
+        _fail({"message": str(e)})
     print(json.dumps(result, indent=2))
 
 
