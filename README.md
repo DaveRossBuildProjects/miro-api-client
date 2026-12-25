@@ -1,5 +1,7 @@
 # Miro API Client
 
+[![tests](https://github.com/DaveRossBuildProjects/miro-api-client/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/DaveRossBuildProjects/miro-api-client/actions/workflows/tests.yml)
+
 A thin, dependency-free (stdlib only) Python client and CLI for the Miro REST API v2, built so Claude (Claude Code or Cowork) can do the things the Miro MCP connector cannot.
 
 ## The problem
@@ -45,6 +47,16 @@ Setup, including how to create the Miro app and use it from Claude Code, is in [
 ## Known caveat
 
 `board copy` uses v2 `copy_from`, which for rich templates (dot voting, polls, prototyping screens, QR companions and similar) can return success but create a blank board. Use `board copy-v1` for content-faithful copies. Check the new board's item count against the template.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+ruff check .
+```
+
+The suite runs offline and needs no Miro token: the client talks to a small fake Miro server on localhost. It covers token discovery, URL encoding, retries, pagination, every CLI command and the `--yes` / `--dry-run` safeguards. GitHub Actions runs it on Python 3.8 and 3.11 to 3.15 for every pull request and every push to `main`.
 
 ## Related
 
