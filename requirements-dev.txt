@@ -1,0 +1,4 @@
+# Development only. miro_api.py itself has no dependencies.
+pytest>=8
+coverage>=7
+ruff==0.17.8
